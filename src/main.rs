@@ -1,11 +1,16 @@
 use bevy::{prelude::*, world_serialization::WorldInstanceReady};
+use std::time::Duration;
 
-const PLAYER_MODEL_PATH: &str = "models/player.glb";
+const PLAYER_MODEL_PATH: &str = "models/untitled.glb";
 
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
-        .add_systems(Startup, (setup_world, setup_player_mesh_and_animation))
+        .add_systems(Startup, (setup_world, start_loading_player))
+        .add_systems(
+            Update,
+            spawn_player_when_gltf_ready.run_if(not(resource_exists::<PlayerAnimations>)),
+        )
         .run();
 }
 
@@ -42,41 +47,91 @@ fn setup_world(
     ));
 }
 
+#[derive(Resource)]
+struct PlayerGltf(Handle<Gltf>);
+
+#[derive(Resource)]
+struct PlayerAnimations {
+    graph_handle: Handle<AnimationGraph>,
+    tpose: AnimationNodeIndex,
+    idle: AnimationNodeIndex,
+    walk: AnimationNodeIndex,
+}
+
 #[derive(Component)]
 struct AnimationToPlay {
     graph_handle: Handle<AnimationGraph>,
     index: AnimationNodeIndex,
 }
 
-fn setup_player_mesh_and_animation(
+fn start_loading_player(mut commands: Commands, asset_server: Res<AssetServer>) {
+    // Start loading the player model and get a glTF handle which we can keep in a PlayerGltf and insert into Bevy as a resource.
+    commands.insert_resource(PlayerGltf(asset_server.load(PLAYER_MODEL_PATH)));
+}
+
+fn spawn_player_when_gltf_ready(
     mut commands: Commands,
+    player_gltf: Res<PlayerGltf>,
     asset_server: Res<AssetServer>,
+    gltfs: Res<Assets<Gltf>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
 ) {
-    // Load animation graph and get the index of the animation we want.
-    let (graph, index) = AnimationGraph::from_clip(
-        asset_server.load(GltfAssetLabel::Animation(0).from_asset(PLAYER_MODEL_PATH)),
-    );
+    // Check if the player model and it's depenencies are loaded, if not then leave this function here.
+    if !asset_server.is_loaded_with_dependencies(&player_gltf.0) {
+        return;
+    }
 
-    // Add animation graph to Bevy and get a handle.
+    // Reach into Bevy's list of loaded glTFs and grab our player model.
+    let gltf = gltfs
+        .get(&player_gltf.0)
+        .expect("loaded glTF should be in the Gltf assets collection");
+
+    // Get an animation graph and the indicies of our animations.
+    let (graph, indicies) = AnimationGraph::from_clips([
+        gltf.named_animations["T-pose"].clone(),
+        gltf.named_animations["Idle"].clone(),
+        gltf.named_animations["Walk"].clone(),
+    ]);
+
+    // Add the animation graph to Bevy and get an animation graph handle.
     let graph_handle = graphs.add(graph);
 
-    // Create a new AnimationToPlay component which contains our graph handle and the animation
-    // index.
-    let animation_to_play = AnimationToPlay {
-        graph_handle,
-        index,
+    // Create a PlayerAnimations Resource to hold the animation graph handle and animation indicies
+    // so we can easily access going forward.
+    let animations = PlayerAnimations {
+        graph_handle: graph_handle.clone(),
+        tpose: indicies[0],
+        idle: indicies[1],
+        walk: indicies[2],
     };
 
-    // Load the model (mesh and material).
-    let mesh_scene =
-        WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(PLAYER_MODEL_PATH)));
+    // Create a new AnimationToPlay component which contains the animation graph handle and the animation we
+    // want to play first.
+    let animation_to_play = AnimationToPlay {
+        graph_handle,
+        index: animations.tpose,
+    };
 
-    // Spawn our new entity (model and animation).
+    // Get our model scene (mesh and material).
+    let mesh_scene = WorldAssetRoot(
+        gltf.default_scene
+            .clone()
+            .expect("a default scene exists in this file"),
+    );
+
+    // Spawn a new entity (model and animation).
     // Add an observer which triggers play_animation_when_ready when loading and spawning is complete.
     commands
         .spawn((animation_to_play, mesh_scene))
         .observe(play_animation_when_ready);
+
+    // Add animations to Bevy as a resource.
+    // This will also stop this whole function from running again. See call in update which checks
+    // if this resouce exists.
+    commands.insert_resource(animations);
+
+    // Remove the PlayerGlft resource as no longer needed.
+    commands.remove_resource::<PlayerGltf>();
 }
 
 fn play_animation_when_ready(
@@ -97,8 +152,20 @@ fn play_animation_when_ready(
                     .entity(child)
                     .insert(AnimationGraphHandle(animation_to_play.graph_handle.clone()));
 
-                // Play animation from index (stored in animation_to_play).
-                animation_player.play(animation_to_play.index).repeat();
+                // Create new tranitions player for smooth transitions between animations.
+                let mut transitions = AnimationTransitions::new();
+
+                // Play our animation.
+                transitions
+                    .play(
+                        &mut animation_player,
+                        animation_to_play.index,
+                        Duration::ZERO,
+                    )
+                    .repeat();
+
+                // Add transitions as a component to this child in case we need to access later.
+                commands.entity(child).insert(transitions);
             }
         }
     }
