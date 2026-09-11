@@ -1,24 +1,22 @@
 use bevy::{prelude::*, world_serialization::WorldInstanceReady};
 use std::time::Duration;
 
-const PLAYER_MODEL_PATH: &str = "models/untitled.glb";
+const CHARACTER_MODEL_PATH: &str = "models/untitled.glb";
 
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
-        .add_systems(Startup, (setup_world, start_loading_player))
+        .add_systems(Startup, (setup_world, load_character_model))
         .add_systems(
             Update,
             (
-                spawn_player_when_gltf_ready.run_if(not(resource_exists::<PlayerAnimations>)),
-                handle_animation_input,
+                spawn_characters.run_if(not(resource_exists::<CharacterAnimations>)),
+                move_player,
+                update_animation.run_if(resource_exists::<CharacterAnimations>),
             ),
         )
         .run();
 }
-
-#[derive(Component)]
-struct MainCamera;
 
 fn setup_world(
     mut commands: Commands,
@@ -27,8 +25,6 @@ fn setup_world(
 ) {
     // Floor
     commands.spawn((
-        //RigidBody::Static,
-        //Collider::cylinder(4.0, 0.1),
         Mesh3d(meshes.add(Cylinder::new(4.0, 0.1))),
         MeshMaterial3d(materials.add(Color::WHITE)),
     ));
@@ -46,20 +42,34 @@ fn setup_world(
     commands.spawn((
         MainCamera,
         Camera3d::default(),
-        Transform::from_xyz(-2.5, 4.5, 9.0).looking_at(Vec3::ZERO, Dir3::Y),
+        Transform::from_xyz(0.0, 4.5, 9.0).looking_at(Vec3::ZERO, Dir3::Y),
     ));
 }
 
-#[derive(Resource)]
-struct PlayerGltf(Handle<Gltf>);
+#[derive(Component)]
+struct MainCamera;
 
-#[derive(Resource)]
-struct PlayerAnimations {
-    graph_handle: Handle<AnimationGraph>,
-    tpose: AnimationNodeIndex,
-    idle: AnimationNodeIndex,
-    walk: AnimationNodeIndex,
+#[derive(Component)]
+struct Character;
+
+#[derive(Component)]
+struct PlayerControlled;
+
+#[derive(Component)]
+struct MovementSpeed(f32);
+
+#[derive(Component)]
+struct RotationSpeed(f32);
+
+#[derive(Component, PartialEq)]
+enum MovementState {
+    Tpose,
+    Idle,
+    Walk,
 }
+
+#[derive(Component)]
+struct AnimationChild(Entity);
 
 #[derive(Component)]
 struct AnimationToPlay {
@@ -67,26 +77,37 @@ struct AnimationToPlay {
     index: AnimationNodeIndex,
 }
 
-fn start_loading_player(mut commands: Commands, asset_server: Res<AssetServer>) {
-    // Start loading the player model and get a glTF handle which we can keep in a PlayerGltf and insert into Bevy as a resource.
-    commands.insert_resource(PlayerGltf(asset_server.load(PLAYER_MODEL_PATH)));
+#[derive(Resource)]
+struct CharacterGltf(Handle<Gltf>);
+
+#[derive(Resource)]
+struct CharacterAnimations {
+    graph_handle: Handle<AnimationGraph>,
+    tpose: AnimationNodeIndex,
+    idle: AnimationNodeIndex,
+    walk: AnimationNodeIndex,
 }
 
-fn spawn_player_when_gltf_ready(
+fn load_character_model(mut commands: Commands, asset_server: Res<AssetServer>) {
+    // Start loading character model and get a glTF handle which we can keep in a CharacterGltf and insert into Bevy as a resource.
+    commands.insert_resource(CharacterGltf(asset_server.load(CHARACTER_MODEL_PATH)));
+}
+
+fn spawn_characters(
     mut commands: Commands,
-    player_gltf: Res<PlayerGltf>,
+    character_gltf: Res<CharacterGltf>,
     asset_server: Res<AssetServer>,
     gltfs: Res<Assets<Gltf>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
 ) {
-    // Check if the player model and it's depenencies are loaded, if not then leave this function here.
-    if !asset_server.is_loaded_with_dependencies(&player_gltf.0) {
+    // Check if character model and it's depenencies are loaded, if not then leave this function here.
+    if !asset_server.is_loaded_with_dependencies(&character_gltf.0) {
         return;
     }
 
-    // Reach into Bevy's list of loaded glTFs and grab our player model.
+    // Reach into Bevy's list of loaded glTFs and grab our character model.
     let gltf = gltfs
-        .get(&player_gltf.0)
+        .get(&character_gltf.0)
         .expect("loaded glTF should be in the Gltf assets collection");
 
     // Get an animation graph and the indicies of our animations.
@@ -99,34 +120,56 @@ fn spawn_player_when_gltf_ready(
     // Add the animation graph to Bevy and get an animation graph handle.
     let graph_handle = graphs.add(graph);
 
-    // Create a PlayerAnimations Resource to hold the animation graph handle and animation indicies
+    // Create a CharacterAnimations Resource to hold the animation graph handle and animation indicies
     // so we can easily access going forward.
-    let animations = PlayerAnimations {
+    let animations = CharacterAnimations {
         graph_handle: graph_handle.clone(),
         tpose: indicies[0],
         idle: indicies[1],
         walk: indicies[2],
     };
 
-    // Create a new AnimationToPlay component which contains the animation graph handle and the animation we
-    // want to play first.
-    let animation_to_play = AnimationToPlay {
-        graph_handle,
-        index: animations.tpose,
-    };
+    // Where to spawn each character. True is player character (keyboard controlled).
+    let spawn_positions = [
+        (Vec3::new(0.0, 0.05, 0.0), true),
+        (Vec3::new(2.0, 0.05, -2.0), false),
+        (Vec3::new(-2.0, 0.05, -2.0), false),
+    ];
 
-    // Get our model scene (mesh and material).
-    let mesh_scene = WorldAssetRoot(
-        gltf.default_scene
-            .clone()
-            .expect("a default scene exists in this file"),
-    );
+    for (position, controlled) in spawn_positions {
+        // Get our model scene (mesh and material).
+        let mesh_scene = WorldAssetRoot(
+            gltf.default_scene
+                .clone()
+                .expect("a default scene exists in this file"),
+        );
 
-    // Spawn a new entity (model and animation).
-    // Add an observer which triggers play_animation_when_ready when loading and spawning is complete.
-    commands
-        .spawn((animation_to_play, mesh_scene))
-        .observe(play_animation_when_ready);
+        // Create a new AnimationToPlay component which contains the animation graph handle and the animation we
+        // want to play first.
+        let animation_to_play = AnimationToPlay {
+            graph_handle: graph_handle.clone(),
+            index: animations.tpose,
+        };
+
+        // Spawn a new entity (character component, movement & postion info, animation & model).
+        let mut entity = commands.spawn((
+            Character,
+            MovementSpeed(1.0),
+            RotationSpeed(10.0),
+            MovementState::Idle,
+            Transform::from_translation(position),
+            animation_to_play,
+            mesh_scene,
+        ));
+
+        // If player character insert the PlayerControlled component
+        if controlled {
+            entity.insert(PlayerControlled);
+        }
+
+        // Add an observer which triggers start_animation_when_ready when loading and spawning is complete.
+        entity.observe(start_animation_when_ready);
+    }
 
     // Add animations to Bevy as a resource.
     // This will also stop this whole function from running again. See call in update which checks
@@ -134,10 +177,10 @@ fn spawn_player_when_gltf_ready(
     commands.insert_resource(animations);
 
     // Remove the PlayerGlft resource as no longer needed.
-    commands.remove_resource::<PlayerGltf>();
+    commands.remove_resource::<CharacterGltf>();
 }
 
-fn play_animation_when_ready(
+fn start_animation_when_ready(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
     children: Query<&Children>,
@@ -169,38 +212,87 @@ fn play_animation_when_ready(
 
                 // Add transitions as a component to this child in case we need to access later.
                 commands.entity(child).insert(transitions);
+
+                // Link the child entity as an AnimationChild to the main spawned entity so we can easily access the animation elsewhere.
+                commands.entity(ready.entity).insert(AnimationChild(child));
             }
         }
     }
 }
 
-fn handle_animation_input(
+fn move_player(
     keyboard_input: Res<ButtonInput<KeyCode>>,
-    animations: Option<Res<PlayerAnimations>>,
-    mut query: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+    mut query: Query<
+        (
+            &mut Transform,
+            &MovementSpeed,
+            &RotationSpeed,
+            &mut MovementState,
+        ),
+        With<PlayerControlled>,
+    >,
+    time: Res<Time>,
 ) {
-    // Check if animations exist (as in they've loaded).
-    let Some(animations) = animations else {
+    let mut direction = Vec3::ZERO;
+
+    if keyboard_input.pressed(KeyCode::KeyW) {
+        direction.z -= 1.0;
+    }
+    if keyboard_input.pressed(KeyCode::KeyA) {
+        direction.x -= 1.0;
+    }
+    if keyboard_input.pressed(KeyCode::KeyS) {
+        direction.z += 1.0;
+    }
+    if keyboard_input.pressed(KeyCode::KeyD) {
+        direction.x += 1.0;
+    }
+
+    let Ok((mut transform, movement_speed, rotation_speed, mut movement_state)) =
+        query.single_mut()
+    else {
         return;
     };
 
-    // Check if a key has just been pressed.
-    let Some(key) = keyboard_input.get_just_pressed().next() else {
-        return;
-    };
+    if direction != Vec3::ZERO {
+        let direction = direction.normalize();
 
-    // Get the animation index for the key that's just been pressed.
-    let index = match key {
-        KeyCode::Digit1 => animations.tpose,
-        KeyCode::Digit2 => animations.idle,
-        KeyCode::Digit3 => animations.walk,
-        _ => return,
-    };
+        transform.translation += direction * movement_speed.0 * time.delta_secs();
 
-    for (mut animation_player, mut transitions) in &mut query {
-        // Make sure the animation at that index isn't already playing. Stops retriggers.
-        if animation_player.animation(index).is_none() {
-            // Play our animation
+        let target_rotation = Transform::default()
+            .looking_to(-direction, Dir3::Y)
+            .rotation;
+
+        transform.rotation = transform
+            .rotation
+            .slerp(target_rotation, rotation_speed.0 * time.delta_secs());
+
+        if *movement_state != MovementState::Walk {
+            *movement_state = MovementState::Walk;
+        }
+    } else {
+        if *movement_state != MovementState::Idle {
+            *movement_state = MovementState::Idle;
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn update_animation(
+    animations: Res<CharacterAnimations>,
+    query: Query<(&MovementState, &AnimationChild), (With<Character>, Changed<MovementState>)>,
+    mut animation_query: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+) {
+    for (movement_state, animation_child) in &query {
+        let index = match movement_state {
+            MovementState::Tpose => animations.tpose,
+            MovementState::Idle => animations.idle,
+            MovementState::Walk => animations.walk,
+        };
+
+        if let Ok((mut animation_player, mut transitions)) =
+            animation_query.get_mut(animation_child.0)
+        {
             transitions
                 .play(&mut animation_player, index, Duration::from_millis(250))
                 .repeat();
