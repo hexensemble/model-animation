@@ -9,7 +9,10 @@ fn main() {
         .add_systems(Startup, (setup_world, start_loading_player))
         .add_systems(
             Update,
-            spawn_player_when_gltf_ready.run_if(not(resource_exists::<PlayerAnimations>)),
+            (
+                spawn_player_when_gltf_ready.run_if(not(resource_exists::<PlayerAnimations>)),
+                handle_animation_input,
+            ),
         )
         .run();
 }
@@ -160,13 +163,47 @@ fn play_animation_when_ready(
                     .play(
                         &mut animation_player,
                         animation_to_play.index,
-                        Duration::ZERO,
+                        Duration::from_millis(250),
                     )
                     .repeat();
 
                 // Add transitions as a component to this child in case we need to access later.
                 commands.entity(child).insert(transitions);
             }
+        }
+    }
+}
+
+fn handle_animation_input(
+    keyboard_input: Res<ButtonInput<KeyCode>>,
+    animations: Option<Res<PlayerAnimations>>,
+    mut query: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+) {
+    // Check if animations exist (as in they've loaded).
+    let Some(animations) = animations else {
+        return;
+    };
+
+    // Check if a key has just been pressed.
+    let Some(key) = keyboard_input.get_just_pressed().next() else {
+        return;
+    };
+
+    // Get the animation index for the key that's just been pressed.
+    let index = match key {
+        KeyCode::Digit1 => animations.tpose,
+        KeyCode::Digit2 => animations.idle,
+        KeyCode::Digit3 => animations.walk,
+        _ => return,
+    };
+
+    for (mut animation_player, mut transitions) in &mut query {
+        // Make sure the animation at that index isn't already playing. Stops retriggers.
+        if animation_player.animation(index).is_none() {
+            // Play our animation
+            transitions
+                .play(&mut animation_player, index, Duration::from_millis(250))
+                .repeat();
         }
     }
 }
