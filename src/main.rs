@@ -8,7 +8,7 @@ use bevy::{
 };
 use std::time::Duration;
 
-const CHARACTER_MODEL_PATH: &str = "models/untitled.glb";
+const CHARACTER_MODEL_PATH: &str = "models/player.glb";
 
 fn main() {
     App::new()
@@ -19,7 +19,9 @@ fn main() {
             (
                 spawn_characters.run_if(not(resource_exists::<CharacterAnimations>)),
                 move_player,
-                update_animation.run_if(resource_exists::<CharacterAnimations>),
+                (handle_shove_animation_end, update_animation)
+                    .chain()
+                    .run_if(resource_exists::<CharacterAnimations>),
             ),
         )
         .run();
@@ -75,6 +77,7 @@ enum MovementState {
     Tpose,
     Idle,
     Walk,
+    Shove,
 }
 
 #[derive(Component)]
@@ -95,6 +98,7 @@ struct CharacterAnimations {
     tpose: AnimationNodeIndex,
     idle: AnimationNodeIndex,
     walk: AnimationNodeIndex,
+    shove: AnimationNodeIndex,
 }
 
 fn load_character_model(mut commands: Commands, asset_server: Res<AssetServer>) {
@@ -123,9 +127,10 @@ fn spawn_characters(
 
     // Get an animation graph and the indicies of our animations.
     let (graph, indicies) = AnimationGraph::from_clips([
-        gltf.named_animations["T-pose"].clone(),
-        gltf.named_animations["Idle"].clone(),
-        gltf.named_animations["Walk"].clone(),
+        gltf.named_animations["t-pose"].clone(),
+        gltf.named_animations["idle"].clone(),
+        gltf.named_animations["walk"].clone(),
+        gltf.named_animations["shove"].clone(),
     ]);
 
     // Add the animation graph to Bevy and get an animation graph handle.
@@ -138,15 +143,17 @@ fn spawn_characters(
         tpose: indicies[0],
         idle: indicies[1],
         walk: indicies[2],
+        shove: indicies[3],
     };
 
-    // Where to spawn each character. True is player character (keyboard controlled).
+    // Where to spawn each character. True is player character (player controlled).
     let spawn_positions = [
         (Vec3::new(0.0, 0.05, 0.0), true),
         (Vec3::new(2.0, 0.05, -2.0), false),
         (Vec3::new(-2.0, 0.05, -2.0), false),
     ];
 
+    // For each character...
     for (position, controlled) in spawn_positions {
         // Get our model scene (mesh and material).
         let mesh_scene = WorldAssetRoot(
@@ -174,7 +181,7 @@ fn spawn_characters(
         let collider_center_offset_y = (aabb.min.y + aabb.max.y) / 2.0;
 
         // Spawn a new entity (character component, rigid body, rotation lock, movement & postion info, animation & model).
-        let mut entity_parent = commands.spawn((
+        let mut parent_entity = commands.spawn((
             Character,
             RigidBody::Dynamic,
             LockedAxes::ROTATION_LOCKED,
@@ -187,17 +194,24 @@ fn spawn_characters(
         ));
 
         // Spawn the collider as a child entity offset to match the mesh's true vertical center.
-        entity_parent.with_children(|parent| {
-            parent.spawn((
+        parent_entity.with_children(|parent| {
+            let mut child_entity = parent.spawn((
                 Collider::cylinder(collider_radius, collider_y),
                 Transform::from_xyz(0.0, collider_center_offset_y, 0.0),
+                CollisionEventsEnabled,
             ));
+
+            // If this character is not player controlled then add a collision observer for shove
+            // animation.
+            if !controlled {
+                child_entity.observe(on_character_shoved);
+            }
         });
 
         // Get entity ID.
-        let entity = entity_parent.id();
+        let entity = parent_entity.id();
 
-        // If entity is a player character insert the PlayerControlled component
+        // If this character is player controlled then insert the PlayerControlled component
         if controlled {
             commands.entity(entity).insert(PlayerControlled);
         }
@@ -312,6 +326,22 @@ fn move_player(
     }
 }
 
+fn on_character_shoved(
+    event: On<CollisionStart>,
+    player: Query<(), With<PlayerControlled>>,
+    mut movement_states: Query<&mut MovementState>,
+) {
+    let (Some(body1), Some(body2)) = (event.body1, event.body2) else {
+        return;
+    };
+
+    if player.contains(body2)
+        && let Ok(mut movement_state) = movement_states.get_mut(body1)
+    {
+        *movement_state = MovementState::Shove;
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn update_animation(
     animations: Res<CharacterAnimations>,
@@ -323,14 +353,35 @@ fn update_animation(
             MovementState::Tpose => animations.tpose,
             MovementState::Idle => animations.idle,
             MovementState::Walk => animations.walk,
+            MovementState::Shove => animations.shove,
         };
 
         if let Ok((mut animation_player, mut transitions)) =
             animation_query.get_mut(animation_child.0)
         {
-            transitions
-                .play(&mut animation_player, index, Duration::from_millis(250))
-                .repeat();
+            let active_animation =
+                transitions.play(&mut animation_player, index, Duration::from_millis(250));
+
+            if *movement_state != MovementState::Shove {
+                active_animation.repeat();
+            }
+        }
+    }
+}
+
+fn handle_shove_animation_end(
+    mut query: Query<(&mut MovementState, &AnimationChild), With<Character>>,
+    animation_players: Query<&AnimationPlayer>,
+) {
+    for (mut movement_state, animation_child) in &mut query {
+        if *movement_state != MovementState::Shove {
+            continue;
+        }
+
+        if let Ok(animation_player) = animation_players.get(animation_child.0)
+            && animation_player.all_finished()
+        {
+            *movement_state = MovementState::Idle;
         }
     }
 }
