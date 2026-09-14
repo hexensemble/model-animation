@@ -1,11 +1,18 @@
-use bevy::{prelude::*, world_serialization::WorldInstanceReady};
+use avian3d::prelude::*;
+use bevy::{
+    camera::primitives::MeshAabb,
+    gltf::{Gltf, GltfMesh},
+    math::bounding::{Aabb3d, BoundingVolume},
+    prelude::*,
+    world_serialization::WorldInstanceReady,
+};
 use std::time::Duration;
 
 const CHARACTER_MODEL_PATH: &str = "models/untitled.glb";
 
 fn main() {
     App::new()
-        .add_plugins(DefaultPlugins)
+        .add_plugins((DefaultPlugins, PhysicsPlugins::default()))
         .add_systems(Startup, (setup_world, load_character_model))
         .add_systems(
             Update,
@@ -25,6 +32,8 @@ fn setup_world(
 ) {
     // Floor
     commands.spawn((
+        RigidBody::Static,
+        Collider::cylinder(4.0, 0.1),
         Mesh3d(meshes.add(Cylinder::new(4.0, 0.1))),
         MeshMaterial3d(materials.add(Color::WHITE)),
     ));
@@ -98,6 +107,8 @@ fn spawn_characters(
     character_gltf: Res<CharacterGltf>,
     asset_server: Res<AssetServer>,
     gltfs: Res<Assets<Gltf>>,
+    gltf_meshes: Res<Assets<GltfMesh>>,
+    meshes: Res<Assets<Mesh>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
 ) {
     // Check if character model and it's depenencies are loaded, if not then leave this function here.
@@ -151,9 +162,22 @@ fn spawn_characters(
             index: animations.tpose,
         };
 
-        // Spawn a new entity (character component, movement & postion info, animation & model).
-        let mut entity = commands.spawn((
+        // Get the axis-aligned bounding box for our model so we can make a collider.
+        let aabb = get_glft_aabb(gltf, &gltf_meshes, &meshes)
+            .expect("character mesh should have geometry");
+
+        // Work out collider dimensions and Y offset.
+        let collider_x = aabb.max.x - aabb.min.x; // width
+        let collider_y = aabb.max.y - aabb.min.y; // height
+        let collider_z = aabb.max.z - aabb.min.z; // depth
+        let collider_radius = collider_x.min(collider_z);
+        let collider_center_offset_y = (aabb.min.y + aabb.max.y) / 2.0;
+
+        // Spawn a new entity (character component, rigid body, rotation lock, movement & postion info, animation & model).
+        let mut entity_parent = commands.spawn((
             Character,
+            RigidBody::Dynamic,
+            LockedAxes::ROTATION_LOCKED,
             MovementSpeed(1.0),
             RotationSpeed(10.0),
             MovementState::Idle,
@@ -162,13 +186,24 @@ fn spawn_characters(
             mesh_scene,
         ));
 
-        // If player character insert the PlayerControlled component
+        // Spawn the collider as a child entity offset to match the mesh's true vertical center.
+        entity_parent.with_children(|parent| {
+            parent.spawn((
+                Collider::cylinder(collider_radius, collider_y),
+                Transform::from_xyz(0.0, collider_center_offset_y, 0.0),
+            ));
+        });
+
+        // Get entity ID.
+        let entity = entity_parent.id();
+
+        // If entity is a player character insert the PlayerControlled component
         if controlled {
-            entity.insert(PlayerControlled);
+            commands.entity(entity).insert(PlayerControlled);
         }
 
         // Add an observer which triggers start_animation_when_ready when loading and spawning is complete.
-        entity.observe(start_animation_when_ready);
+        commands.entity(entity).observe(start_animation_when_ready);
     }
 
     // Add animations to Bevy as a resource.
@@ -298,4 +333,34 @@ fn update_animation(
                 .repeat();
         }
     }
+}
+
+fn get_glft_aabb(
+    gltf: &Gltf,
+    gltf_meshes: &Assets<GltfMesh>,
+    meshes: &Assets<Mesh>,
+) -> Option<Aabb3d> {
+    let mut combined: Option<Aabb3d> = None;
+
+    for mesh_handle in &gltf.meshes {
+        let Some(gltf_mesh) = gltf_meshes.get(mesh_handle) else {
+            continue;
+        };
+        for primitive in &gltf_mesh.primitives {
+            let Some(mesh) = meshes.get(&primitive.mesh) else {
+                continue;
+            };
+            let Some(aabb) = mesh.compute_aabb() else {
+                continue;
+            };
+            let aabb3d: Aabb3d = aabb.into();
+
+            combined = Some(match combined {
+                Some(existing) => existing.merge(&aabb3d),
+                None => aabb3d,
+            });
+        }
+    }
+
+    combined
 }
