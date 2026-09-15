@@ -1,19 +1,30 @@
 use avian3d::prelude::*;
 use bevy::{
     camera::primitives::MeshAabb,
+    diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     gltf::{Gltf, GltfMesh},
     math::bounding::{Aabb3d, BoundingVolume},
     prelude::*,
     world_serialization::WorldInstanceReady,
 };
+use bevy_framepace::*;
 use std::time::Duration;
 
+const FPS_CAP: f64 = 30.0;
 const CHARACTER_MODEL_PATH: &str = "models/player.glb";
 
 fn main() {
     App::new()
-        .add_plugins((DefaultPlugins, PhysicsPlugins::default()))
-        .add_systems(Startup, (setup_world, load_character_model))
+        .add_plugins((
+            DefaultPlugins,
+            PhysicsPlugins::default(),
+            FramepacePlugin,
+            FrameTimeDiagnosticsPlugin::default(),
+        ))
+        .add_systems(
+            Startup,
+            (setup_framepace, setup_world, setup_ui, load_character_model),
+        )
         .add_systems(
             Update,
             (
@@ -22,9 +33,14 @@ fn main() {
                 (handle_shove_animation_end, update_animation)
                     .chain()
                     .run_if(resource_exists::<CharacterAnimations>),
+                update_fps_text,
             ),
         )
         .run();
+}
+
+fn setup_framepace(mut settings: ResMut<FramepaceSettings>) {
+    settings.limiter = Limiter::from_framerate(FPS_CAP);
 }
 
 fn setup_world(
@@ -56,6 +72,28 @@ fn setup_world(
         Transform::from_xyz(0.0, 4.5, 9.0).looking_at(Vec3::ZERO, Dir3::Y),
     ));
 }
+
+fn setup_ui(mut commands: Commands) {
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            top: px(50.0),
+            left: px(50.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(5.0),
+            ..default()
+        })
+        .with_children(|parent| {
+            parent
+                .spawn(Text::new("FPS: "))
+                .with_child((TextSpan::default(), FPSText));
+
+            parent.spawn(Text::new("Press W, A, S, or D to move"));
+        });
+}
+
+#[derive(Component)]
+struct FPSText;
 
 #[derive(Component)]
 struct MainCamera;
@@ -414,4 +452,14 @@ fn get_glft_aabb(
     }
 
     combined
+}
+
+fn update_fps_text(spans: Query<&mut TextSpan, With<FPSText>>, diagnostics: Res<DiagnosticsStore>) {
+    for mut span in spans {
+        if let Some(fps) = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS)
+            && let Some(value) = fps.smoothed()
+        {
+            **span = format!("{:.0}", value);
+        }
+    }
 }
