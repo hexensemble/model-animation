@@ -1,4 +1,4 @@
-# model-animation
+# Model Animation
 
 Animated characters with physics in a 3D scene. Built with Rust and Bevy. 🚶
 
