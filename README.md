@@ -9,6 +9,7 @@ Features:
 - 3D asset loading
 - Animations
 - Two character types
+- Movable player character via user input (WASD)
 - Physics
 - Collision detection
 - Collision reaction
