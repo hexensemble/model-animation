@@ -8,10 +8,12 @@ use bevy::{
     world_serialization::WorldInstanceReady,
 };
 use bevy_framepace::*;
+use std::collections::HashMap;
 use std::time::Duration;
 
 const FPS_CAP: f64 = 30.0;
-const CHARACTER_MODEL_PATH: &str = "models/player.glb";
+const MODEL_PATH_PLAYER: &str = "models/player.glb";
+const MODEL_PATH_ENEMY: &str = "models/enemy.glb";
 
 fn main() {
     App::new()
@@ -23,16 +25,21 @@ fn main() {
         ))
         .add_systems(
             Startup,
-            (setup_framepace, setup_world, setup_ui, load_character_model),
+            (
+                setup_framepace,
+                setup_world,
+                setup_ui,
+                load_character_models,
+            ),
         )
         .add_systems(
             Update,
             (
-                spawn_characters.run_if(not(resource_exists::<CharacterAnimations>)),
+                spawn_characters.run_if(not(resource_exists::<LoadedAnimations>)),
                 move_player,
-                (handle_shove_animation_end, update_animation)
+                (handle_shove_animation, update_animations)
                     .chain()
-                    .run_if(resource_exists::<CharacterAnimations>),
+                    .run_if(resource_exists::<LoadedAnimations>),
                 update_fps_text,
             ),
         )
@@ -92,6 +99,16 @@ fn setup_ui(mut commands: Commands) {
         });
 }
 
+fn update_fps_text(spans: Query<&mut TextSpan, With<FPSText>>, diagnostics: Res<DiagnosticsStore>) {
+    for mut span in spans {
+        if let Some(fps) = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS)
+            && let Some(value) = fps.smoothed()
+        {
+            **span = format!("{:.0}", value);
+        }
+    }
+}
+
 #[derive(Component)]
 struct FPSText;
 
@@ -100,6 +117,12 @@ struct MainCamera;
 
 #[derive(Component)]
 struct Character;
+
+#[derive(Component, Copy, Clone, Eq, PartialEq, Hash)]
+enum CharacterType {
+    Player,
+    Enemy,
+}
 
 #[derive(Component)]
 struct PlayerControlled;
@@ -128,7 +151,10 @@ struct AnimationToPlay {
 }
 
 #[derive(Resource)]
-struct CharacterGltf(Handle<Gltf>);
+struct CharacterGltfs {
+    player: Handle<Gltf>,
+    enemy: Handle<Gltf>,
+}
 
 #[derive(Resource)]
 struct CharacterAnimations {
@@ -139,88 +165,126 @@ struct CharacterAnimations {
     shove: AnimationNodeIndex,
 }
 
-fn load_character_model(mut commands: Commands, asset_server: Res<AssetServer>) {
-    // Start loading character model and get a glTF handle which we can keep in a CharacterGltf and insert into Bevy as a resource.
-    commands.insert_resource(CharacterGltf(asset_server.load(CHARACTER_MODEL_PATH)));
+#[derive(Resource)]
+struct LoadedAnimations(HashMap<CharacterType, CharacterAnimations>);
+
+fn load_character_models(mut commands: Commands, asset_server: Res<AssetServer>) {
+    // Start loading character models and get glTF handles which we can keep in a CharacterGltfs and insert into Bevy as a resource.
+    commands.insert_resource(CharacterGltfs {
+        player: asset_server.load(MODEL_PATH_PLAYER),
+        enemy: asset_server.load(MODEL_PATH_ENEMY),
+    });
 }
 
 fn spawn_characters(
     mut commands: Commands,
-    character_gltf: Res<CharacterGltf>,
+    character_gltfs: Res<CharacterGltfs>,
     asset_server: Res<AssetServer>,
     gltfs: Res<Assets<Gltf>>,
     gltf_meshes: Res<Assets<GltfMesh>>,
     meshes: Res<Assets<Mesh>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
 ) {
-    // Check if character model and it's depenencies are loaded, if not then leave this function here.
-    if !asset_server.is_loaded_with_dependencies(&character_gltf.0) {
+    // Check if character models and their depenencies are loaded, if not then leave this function here.
+    if !asset_server.is_loaded_with_dependencies(&character_gltfs.player)
+        || !asset_server.is_loaded_with_dependencies(&character_gltfs.enemy)
+    {
         return;
     }
 
-    // Reach into Bevy's list of loaded glTFs and grab our character model.
-    let gltf = gltfs
-        .get(&character_gltf.0)
-        .expect("loaded glTF should be in the Gltf assets collection");
+    // HashMaps for animations, model scenes (mesh and material), and colliders based on character
+    // types.
+    let mut animations_by_type: HashMap<CharacterType, CharacterAnimations> = HashMap::new();
+    let mut model_scenes_by_type = HashMap::new(); // Inferred
+    let mut colliders_by_type: HashMap<CharacterType, ColliderDimensions> = HashMap::new();
 
-    // Get an animation graph and the indicies of our animations.
-    let (graph, indicies) = AnimationGraph::from_clips([
-        gltf.named_animations["t-pose"].clone(),
-        gltf.named_animations["idle"].clone(),
-        gltf.named_animations["walk"].clone(),
-        gltf.named_animations["shove"].clone(),
-    ]);
-
-    // Add the animation graph to Bevy and get an animation graph handle.
-    let graph_handle = graphs.add(graph);
-
-    // Create a CharacterAnimations Resource to hold the animation graph handle and animation indicies
-    // so we can easily access going forward.
-    let animations = CharacterAnimations {
-        graph_handle: graph_handle.clone(),
-        tpose: indicies[0],
-        idle: indicies[1],
-        walk: indicies[2],
-        shove: indicies[3],
-    };
-
-    // Where to spawn each character. True is player character (player controlled).
-    let spawn_positions = [
-        (Vec3::new(0.0, 0.05, 0.0), true),
-        (Vec3::new(2.0, 0.05, -2.0), false),
-        (Vec3::new(-2.0, 0.05, -2.0), false),
+    // Creat a new array of character types and their glFTs as tuples.
+    let types_and_gltfs = [
+        (CharacterType::Player, &character_gltfs.player),
+        (CharacterType::Enemy, &character_gltfs.enemy),
     ];
 
-    // For each character...
-    for (position, controlled) in spawn_positions {
-        // Get our model scene (mesh and material).
-        let mesh_scene = WorldAssetRoot(
+    // For every character type and it's Gltf in the above array...
+    for (character_type, gltf_handle) in types_and_gltfs {
+        // Reach into Bevy's list of loaded glTFs and grab the character model.
+        let gltf = gltfs
+            .get(gltf_handle)
+            .expect("loaded glTF:should be in the Gltf assets collection");
+
+        // Get an animation graph and the indicies of the model's animations.
+        let (graph, indicies) = AnimationGraph::from_clips([
+            gltf.named_animations["t-pose"].clone(),
+            gltf.named_animations["idle"].clone(),
+            gltf.named_animations["walk"].clone(),
+            gltf.named_animations["shove"].clone(),
+        ]);
+
+        // Add the animation graph to Bevy and get an animation graph handle.
+        let graph_handle = graphs.add(graph);
+
+        // Create a CharacterAnimations Resource to hold the animation graph handle and animation indicies
+        // so we can easily access going forward.
+        // Add to the animations_by_type HashMap with the character type as index.
+        animations_by_type.insert(
+            character_type,
+            CharacterAnimations {
+                graph_handle,
+                tpose: indicies[0],
+                idle: indicies[1],
+                walk: indicies[2],
+                shove: indicies[3],
+            },
+        );
+
+        // Get the model scene (mesh and material).
+        // Add to the model_scenes_by_type HashMap with the character type as index.
+        model_scenes_by_type.insert(
+            character_type,
             gltf.default_scene
                 .clone()
                 .expect("a default scene exists in this file"),
         );
 
-        // Create a new AnimationToPlay component which contains the animation graph handle and the animation we
-        // want to play first.
-        let animation_to_play = AnimationToPlay {
-            graph_handle: graph_handle.clone(),
-            index: animations.tpose,
-        };
-
-        // Get the axis-aligned bounding box for our model so we can make a collider.
+        // Get the axis-aligned bounding box for the model so we can make a collider.
         let aabb = get_glft_aabb(gltf, &gltf_meshes, &meshes)
             .expect("character mesh should have geometry");
 
-        // Work out collider dimensions and Y offset.
-        let collider_x = aabb.max.x - aabb.min.x; // width
-        let collider_y = aabb.max.y - aabb.min.y; // height
-        let collider_z = aabb.max.z - aabb.min.z; // depth
-        let collider_radius = collider_x.min(collider_z);
-        let collider_center_offset_y = (aabb.min.y + aabb.max.y) / 2.0;
+        // Get the collider dimensions from the axis-aligned bounding box.
+        let collider_dimensions = ColliderDimensions::from_aabb(&aabb);
 
-        // Spawn a new entity (character component, rigid body, rotation lock, movement & postion info, animation & model).
+        // Add the collider dimensions to the colliders_by_type HashMap with the character type as index.
+        colliders_by_type.insert(character_type, collider_dimensions);
+    }
+
+    // Where to spawn each character. True is player controlled character.
+    let spawn_data = [
+        (Vec3::new(0.0, 0.05, 0.0), true, CharacterType::Player),
+        (Vec3::new(2.0, 0.05, -2.0), false, CharacterType::Enemy),
+        (Vec3::new(-2.0, 0.05, -2.0), false, CharacterType::Enemy),
+    ];
+
+    // For each character...
+    for (position, player_controlled, character_type) in spawn_data {
+        // Get animations.
+        let animations = &animations_by_type[&character_type];
+
+        // Get collider dimensions.
+        let collider_dimensions = &colliders_by_type[&character_type];
+
+        // Get model scene (mesh and material).
+        let model_scene = WorldAssetRoot(model_scenes_by_type[&character_type].clone());
+
+        // Create a new AnimationToPlay component which contains the animation graph handle and the animation we
+        // want to play first.
+        let animation_to_play = AnimationToPlay {
+            graph_handle: animations.graph_handle.clone(),
+            index: animations.tpose,
+        };
+
+        // Spawn a new entity with all the components that make up a character.
         let mut parent_entity = commands.spawn((
             Character,
+            character_type,
             RigidBody::Dynamic,
             LockedAxes::ROTATION_LOCKED,
             MovementSpeed(1.0),
@@ -228,20 +292,20 @@ fn spawn_characters(
             MovementState::Idle,
             Transform::from_translation(position),
             animation_to_play,
-            mesh_scene,
+            model_scene,
         ));
 
         // Spawn the collider as a child entity offset to match the mesh's true vertical center.
         parent_entity.with_children(|parent| {
             let mut child_entity = parent.spawn((
-                Collider::cylinder(collider_radius, collider_y),
-                Transform::from_xyz(0.0, collider_center_offset_y, 0.0),
+                Collider::cylinder(collider_dimensions.radius, collider_dimensions.height),
+                Transform::from_xyz(0.0, collider_dimensions.center_offset_y, 0.0),
                 CollisionEventsEnabled,
             ));
 
             // If this character is not player controlled then add a collision observer for shove
             // animation.
-            if !controlled {
+            if !player_controlled {
                 child_entity.observe(on_character_shoved);
             }
         });
@@ -250,7 +314,7 @@ fn spawn_characters(
         let entity = parent_entity.id();
 
         // If this character is player controlled then insert the PlayerControlled component
-        if controlled {
+        if player_controlled {
             commands.entity(entity).insert(PlayerControlled);
         }
 
@@ -261,10 +325,10 @@ fn spawn_characters(
     // Add animations to Bevy as a resource.
     // This will also stop this whole function from running again. See call in update which checks
     // if this resouce exists.
-    commands.insert_resource(animations);
+    commands.insert_resource(LoadedAnimations(animations_by_type));
 
-    // Remove the PlayerGlft resource as no longer needed.
-    commands.remove_resource::<CharacterGltf>();
+    // Remove the CharacterGlfts resource as no longer needed.
+    commands.remove_resource::<CharacterGltfs>();
 }
 
 fn start_animation_when_ready(
@@ -302,6 +366,57 @@ fn start_animation_when_ready(
 
                 // Link the child entity as an AnimationChild to the main spawned entity so we can easily access the animation elsewhere.
                 commands.entity(ready.entity).insert(AnimationChild(child));
+            }
+        }
+    }
+}
+
+fn handle_shove_animation(
+    mut query: Query<(&mut MovementState, &AnimationChild), With<Character>>,
+    animation_players: Query<&AnimationPlayer>,
+) {
+    for (mut movement_state, animation_child) in &mut query {
+        if *movement_state != MovementState::Shove {
+            continue;
+        }
+
+        if let Ok(animation_player) = animation_players.get(animation_child.0)
+            && animation_player.all_finished()
+        {
+            *movement_state = MovementState::Idle;
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn update_animations(
+    animations_by_type: Res<LoadedAnimations>,
+    query: Query<
+        (&MovementState, &CharacterType, &AnimationChild),
+        (With<Character>, Changed<MovementState>),
+    >,
+    mut animation_query: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+) {
+    for (movement_state, character_type, animation_child) in &query {
+        let Some(animations) = animations_by_type.0.get(character_type) else {
+            continue;
+        };
+
+        let index = match movement_state {
+            MovementState::Tpose => animations.tpose,
+            MovementState::Idle => animations.idle,
+            MovementState::Walk => animations.walk,
+            MovementState::Shove => animations.shove,
+        };
+
+        if let Ok((mut animation_player, mut transitions)) =
+            animation_query.get_mut(animation_child.0)
+        {
+            let active_animation =
+                transitions.play(&mut animation_player, index, Duration::from_millis(250));
+
+            if *movement_state != MovementState::Shove {
+                active_animation.repeat();
             }
         }
     }
@@ -380,50 +495,6 @@ fn on_character_shoved(
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn update_animation(
-    animations: Res<CharacterAnimations>,
-    query: Query<(&MovementState, &AnimationChild), (With<Character>, Changed<MovementState>)>,
-    mut animation_query: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
-) {
-    for (movement_state, animation_child) in &query {
-        let index = match movement_state {
-            MovementState::Tpose => animations.tpose,
-            MovementState::Idle => animations.idle,
-            MovementState::Walk => animations.walk,
-            MovementState::Shove => animations.shove,
-        };
-
-        if let Ok((mut animation_player, mut transitions)) =
-            animation_query.get_mut(animation_child.0)
-        {
-            let active_animation =
-                transitions.play(&mut animation_player, index, Duration::from_millis(250));
-
-            if *movement_state != MovementState::Shove {
-                active_animation.repeat();
-            }
-        }
-    }
-}
-
-fn handle_shove_animation_end(
-    mut query: Query<(&mut MovementState, &AnimationChild), With<Character>>,
-    animation_players: Query<&AnimationPlayer>,
-) {
-    for (mut movement_state, animation_child) in &mut query {
-        if *movement_state != MovementState::Shove {
-            continue;
-        }
-
-        if let Ok(animation_player) = animation_players.get(animation_child.0)
-            && animation_player.all_finished()
-        {
-            *movement_state = MovementState::Idle;
-        }
-    }
-}
-
 fn get_glft_aabb(
     gltf: &Gltf,
     gltf_meshes: &Assets<GltfMesh>,
@@ -454,12 +525,24 @@ fn get_glft_aabb(
     combined
 }
 
-fn update_fps_text(spans: Query<&mut TextSpan, With<FPSText>>, diagnostics: Res<DiagnosticsStore>) {
-    for mut span in spans {
-        if let Some(fps) = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS)
-            && let Some(value) = fps.smoothed()
-        {
-            **span = format!("{:.0}", value);
+struct ColliderDimensions {
+    radius: f32,
+    height: f32,
+    center_offset_y: f32,
+}
+
+impl ColliderDimensions {
+    fn from_aabb(aabb: &Aabb3d) -> Self {
+        let x = aabb.max.x - aabb.min.x; // width
+        let y = aabb.max.y - aabb.min.y; // height
+        let z = aabb.max.z - aabb.min.z; // depth
+        let radius = x.min(z);
+        let center_offset_y = (aabb.min.y + aabb.max.y) / 2.0;
+
+        Self {
+            radius,
+            height: y,
+            center_offset_y,
         }
     }
 }
