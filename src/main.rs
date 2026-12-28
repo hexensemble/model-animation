@@ -12,8 +12,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 const FPS_CAP: f64 = 30.0;
+
 const MODEL_PATH_PLAYER: &str = "models/player.glb";
 const MODEL_PATH_ENEMY: &str = "models/enemy.glb";
+
+const MOVEMENT_SPEED: f32 = 2.0;
+const ROTATION_SPEED: f32 = 10.0;
 
 fn main() {
     App::new()
@@ -287,8 +291,8 @@ fn spawn_characters(
             character_type,
             RigidBody::Dynamic,
             LockedAxes::ROTATION_LOCKED,
-            MovementSpeed(1.0),
-            RotationSpeed(10.0),
+            MovementSpeed(MOVEMENT_SPEED),
+            RotationSpeed(ROTATION_SPEED),
             MovementState::Idle,
             Transform::from_translation(position),
             animation_to_play,
