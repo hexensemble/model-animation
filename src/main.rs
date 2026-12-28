@@ -16,6 +16,8 @@ const FPS_CAP: f64 = 30.0;
 const MODEL_PATH_PLAYER: &str = "models/player.glb";
 const MODEL_PATH_ENEMY: &str = "models/enemy.glb";
 
+const FONT_SIZE: f32 = 10.0;
+
 const MOVEMENT_SPEED: f32 = 2.0;
 const ROTATION_SPEED: f32 = 10.0;
 
@@ -85,21 +87,26 @@ fn setup_world(
 }
 
 fn setup_ui(mut commands: Commands) {
+    let font = TextFont {
+        font_size: FontSize::Px(FONT_SIZE),
+        ..default()
+    };
+
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
-            top: px(50.0),
-            left: px(50.0),
+            top: px(25.0),
+            left: px(25.0),
             flex_direction: FlexDirection::Column,
             row_gap: px(5.0),
             ..default()
         })
         .with_children(|parent| {
             parent
-                .spawn(Text::new("FPS: "))
-                .with_child((TextSpan::default(), FPSText));
+                .spawn((Text::new("FPS: "), font.clone()))
+                .with_child((TextSpan::default(), font.clone(), FPSText));
 
-            parent.spawn(Text::new("Press W, A, S, or D to move"));
+            parent.spawn((Text::new("Press W, A, S, or D to move"), font));
         });
 }
 
