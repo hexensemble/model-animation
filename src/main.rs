@@ -47,6 +47,7 @@ fn main() {
                     .chain()
                     .run_if(resource_exists::<LoadedAnimations>),
                 update_fps_text,
+                quit_game,
             ),
         )
         .run();
@@ -106,7 +107,9 @@ fn setup_ui(mut commands: Commands) {
                 .spawn((Text::new("FPS: "), font.clone()))
                 .with_child((TextSpan::default(), font.clone(), FPSText));
 
-            parent.spawn((Text::new("Press W, A, S, D to move"), font));
+            parent.spawn((Text::new("Press W, A, S, D to move"), font.clone()));
+
+            parent.spawn((Text::new("Press Esc to quit"), font));
         });
 }
 
@@ -556,5 +559,14 @@ impl ColliderDimensions {
             height: y,
             center_offset_y,
         }
+    }
+}
+
+fn quit_game(
+    keyboard_input: Res<ButtonInput<KeyCode>>,
+    mut message_writer: MessageWriter<AppExit>,
+) {
+    if keyboard_input.just_pressed(KeyCode::Escape) {
+        message_writer.write(AppExit::Success);
     }
 }
