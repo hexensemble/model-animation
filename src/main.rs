@@ -137,6 +137,7 @@ struct MovementSpeed(f32);
 #[derive(Component)]
 struct RotationSpeed(f32);
 
+#[allow(dead_code)] // T-Pose not used.
 #[derive(Component, PartialEq)]
 enum MovementState {
     Tpose,
