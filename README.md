@@ -4,7 +4,7 @@ Animated characters with physics in a 3D scene. Built with Rust and Bevy. 🚶
 
 <br>
 
-https://github.com/user-attachments/assets/1daa0e21-65e0-4974-8e71-356d96d9ff54
+https://github.com/user-attachments/assets/49a1984f-9cc6-4904-9393-ab66762f8059
 
 <br>
 
